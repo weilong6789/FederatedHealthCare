@@ -260,6 +260,8 @@ One run (K = 20, seed 1) was assigned a node with no usable GPU, fell back to CP
 
 ## Open questions and next steps
 
+- Heart disease: a fixed clinical rule (Diamond-Forrester) scores below chance here, and FLamby's per-hospital scaling costs about 0.07 accuracy. See [`fl-tabular/results/diamond_forrester.md`](fl-tabular/results/diamond_forrester.md) and [`IDEAS.md`](IDEAS.md).
+- Keeping Adam state can't change the ISIC right side (K = 5820 has no reset at all). Test the drift explanation there with FedProx or server-side Adam.
 - Test the Adam explanation: rerun ISIC K = 1, 5 and 20 with each hospital's Adam state kept across rounds. If it holds, K = 1 should land near pooled and the curve should fall from left to right.
 - Run FedAvg at FLamby's actual budget (K = 100, 9 rounds) on ISIC to see how much the results depend on the bigger budget.
 - Repeat the per-patient error analysis for ISIC.

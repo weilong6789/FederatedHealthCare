@@ -64,6 +64,18 @@ The last line tells Flower to simulate 4 clients, one per hospital. Flower's
 default is 10; the 6 extra ones have no hospital and crash every round (the
 results are unaffected, but the log fills with errors).
 
+## Diamond-Forrester baseline
+
+`diamond_forrester.py` scores a fixed clinical table (age, sex, chest pain
+type; nothing trained) on the same test patients. It reads the raw UCI files,
+so point it at the folder `download.py` created:
+
+```bash
+python diamond_forrester.py --data ~/FLamby/flamby/datasets/fed_heart_disease/dataset_creation_scripts/heart_disease_dataset
+```
+
+It needs only pandas and scikit-learn, and writes `results/diamond_forrester.md`.
+
 ## Run
 
 Always run from this folder, with the env active: results are written to
