@@ -117,6 +117,37 @@ def scaling_check(data_dir):
             md.append(f"| {fname} | {sname} | {((p >= .5) == yt).mean():.3f} | {roc_auc_score(yt, p):.3f} |")
     md.append("\nMean age / cholesterol / disease rate by hospital: " + "; ".join(
         f"{HOSP[c]} {g[0].mean():.0f} / {g[4].mean():.0f} / {g.y.mean():.2f}" for c, g in a.groupby("c")) + ".")
+
+    # which features carry the signal: each one alone, and the full model without it
+    names = {0: "age", 1: "sex", 2: "chest pain type", 3: "resting blood pressure",
+             4: "cholesterol", 5: "fasting blood sugar > 120", 6: "resting ECG",
+             7: "max heart rate", 8: "exercise-induced angina", 9: "ST depression on exercise"}
+    groups = {}
+    for col in X.columns:
+        groups.setdefault(names[int(col.split("_")[0])], []).append(col)
+
+    def auc(XX, cols):
+        p = LogisticRegression(max_iter=5000).fit(XX[cols].values[tr], a.y[tr]) \
+            .predict_proba(XX[cols].values[~tr])[:, 1]
+        return roc_auc_score(a.y[~tr], p)
+
+    res = {}
+    for XX, sname in [(per_site, "per"), (glob, "glob")]:
+        full = auc(XX, list(X.columns))
+        for g, cols in groups.items():
+            rest = [c for c in X.columns if c not in cols]
+            res.setdefault(g, {})[sname] = (auc(XX, cols), full - auc(XX, rest))
+    md += ["\n## Which features carry the signal (sklearn logistic regression, test AUC)\n",
+           "\"Alone\" is a model on that feature only. \"Lost when removed\" is the full 13-feature "
+           "model's AUC minus the AUC without that feature. With 254 test patients, differences "
+           "of about 0.02 are within noise.\n",
+           "| feature | alone, per-hospital scaling | alone, global scaling | "
+           "lost when removed, per-hospital | lost when removed, global |",
+           "|---|---|---|---|---|"]
+    for g in sorted(res, key=lambda g: -res[g]["per"][0]):
+        r = res[g]
+        md.append(f"| {g} | {r['per'][0]:.3f} | {r['glob'][0]:.3f} | "
+                  f"{r['per'][1]:+.3f} | {r['glob'][1]:+.3f} |")
     return md
 
 
@@ -164,21 +195,28 @@ def main():
         s = score_row(fn, all_idx)
         md.append(f"| {name} | {s['accuracy']:.3f} | {s['balanced_accuracy']:.3f} | {s['auc']:.3f} |")
 
-    rng = np.random.default_rng(0)
-    md.append("\nPaired bootstrap over test patients, pooled minus Diamond-Forrester "
-              f"({args.boot} resamples, 95% interval):\n")
-    md.append("| metric | difference [95% CI] |\n|---|---|")
-    pooled, dfrow = rows["pooled (13 features, mean of 5 seeds)"], rows["Diamond-Forrester (fixed table)"]
-    point = {k: score_row(pooled, all_idx)[k] - score_row(dfrow, all_idx)[k] for k in ["accuracy", "balanced_accuracy", "auc"]}
-    diffs = {k: [] for k in point}
-    for _ in range(args.boot):
-        idx = rng.integers(0, len(test), len(test))
-        a, b = score_row(pooled, idx), score_row(dfrow, idx)
-        for k in diffs:
-            diffs[k].append(a[k] - b[k])
-    for k in diffs:
-        lo, hi = np.nanpercentile(diffs[k], [2.5, 97.5])
-        md.append(f"| {k} | {point[k]:+.3f} [{lo:+.3f}, {hi:+.3f}] |")
+    md.append(f"\nPaired bootstrap over test patients ({args.boot} resamples, 95% interval). "
+              "An interval that includes 0 means no clear difference.\n")
+    md.append("| comparison | accuracy | balanced accuracy | AUC |\n|---|---|---|---|")
+    pooled = rows["pooled (13 features, mean of 5 seeds)"]
+    for label, a_fn, b_fn in [
+            ("pooled minus Diamond-Forrester", pooled, rows["Diamond-Forrester (fixed table)"]),
+            ("age+sex+cp logistic minus pooled",
+             rows["age+sex+cp logistic (all training patients, unscaled)"], pooled)]:
+        rng = np.random.default_rng(0)
+        keys = ["accuracy", "balanced_accuracy", "auc"]
+        point = {k: score_row(a_fn, all_idx)[k] - score_row(b_fn, all_idx)[k] for k in keys}
+        diffs = {k: [] for k in keys}
+        for _ in range(args.boot):
+            idx = rng.integers(0, len(test), len(test))
+            a, b = score_row(a_fn, idx), score_row(b_fn, idx)
+            for k in keys:
+                diffs[k].append(a[k] - b[k])
+        cells = []
+        for k in keys:
+            lo, hi = np.nanpercentile(diffs[k], [2.5, 97.5])
+            cells.append(f"{point[k]:+.3f} [{lo:+.3f}, {hi:+.3f}]")
+        md.append(f"| {label} | " + " | ".join(cells) + " |")
 
     md.append("\n## Per hospital (accuracy / balanced accuracy / AUC)\n")
     md.append("| method | " + " | ".join(HOSP) + " |\n|---|" + "---|" * 4)
