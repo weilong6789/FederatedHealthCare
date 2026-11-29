@@ -31,6 +31,13 @@ Notation: K is FedAvg local steps per round, T is total communication rounds (T 
 - Added `RUN_GUIDE.md` (setup, running, outputs for both experiments).
 - Heart disease: `budget_sweep.py` repeats the K sweep at budgets from 2440 steps (20 epochs) down to 2, with a paired bootstrap over test patients. Scores hold pooled-at-20-epochs down to about 600 steps (4.9 epochs) on accuracy and balanced accuracy, and 840 steps (6.9 epochs) on AUC. `budget_sweep.md` still labels runs "FedAvg T=" for local steps (old naming).
 
+### Nov 28 (Sat)
+- `IDEAS.md`: notes on whether heart disease needs a learned model, where healthcare FL is used, why the same patients are always wrong, FLamby's setup, and resetting Adam each round.
+- Heart disease: `diamond_forrester.py` scores the Diamond-Forrester table (age, sex, chest pain type, no training). Below chance on the test patients (accuracy 0.421, AUC 0.386), because asymptomatic patients are 76% sick in this referral cohort and the table ranks them lowest. The same 3 inputs with learned weights reach 0.783 / 0.839. FLamby's per-hospital scaling costs the 13-feature logistic regression about 0.07 accuracy and 0.08 AUC against one global scaling.
+
+### Nov 29 (Sun)
+- `diamond_forrester.py` adds a bootstrap of the age+sex+cp model against pooled (a tie: accuracy +0.037 [−0.014, +0.088]) and a feature table, each feature alone and the full model without it. ST depression, chest pain type, exercise angina and max heart rate carry the signal; age and sex are weak alone; cholesterol, blood pressure, resting ECG and fasting sugar add nothing.
+
 ### Open
 - Whether pooled keeps improving past 40 epochs on ISIC.
 - Whether the ISIC K sweep needs a 40-epoch version.
