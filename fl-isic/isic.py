@@ -1,9 +1,11 @@
-"""Pooled, local and FedAvg on FLamby's Fed-ISIC2019, on one GPU.
+"""Pooled, local, FedAvg and other federated strategies on FLamby's Fed-ISIC2019, on one GPU.
 
     python isic.py --method pooled --seed 0
     python isic.py --method fedavg --T 100 --seed 0
     python isic.py --method local --seed 0
     python isic.py --method fedavg --T 1 --keep-opt --out results_keepopt
+    python isic.py --method fedprox --mu 0.01 --T 97 --keep-opt --out results_algos
+    python isic.py --method fedadam --server-lr 0.01 --T 97 --keep-opt --out results_algos
     python isic.py --method pooled --epochs 1 --max-images 512    # quick smoke test
 
 Six hospitals, 8 skin-lesion classes, about 23k dermoscopy images. Model,
@@ -25,6 +27,34 @@ instead keeps its own optimizer for the whole run: every round it loads the
 global weights but carries its Adam moments (or SGD momentum) over from its
 previous round. The state still never leaves the hospital, and the run is
 logged with opt "<opt>-keep".
+
+Other federated strategies run the same rounds as FedAvg (same budget, T,
+hospital sampling and weighting) and change one side of it:
+
+  on the hospitals
+    fedprox     adds mu/2 * ||w - w_global||^2 to each hospital's loss, pulling
+                its weights back toward the round's global model (Li et al. 2020).
+    scaffold    adds c - c_i to every gradient, where c_i estimates hospital
+                i's mean gradient last round and c their size-weighted average,
+                so each hospital steps roughly along the global gradient
+                (Karimireddy et al. 2020). c_i is the mean of the hospital's raw
+                minibatch gradients over its T steps: with plain SGD that equals
+                the paper's option II, and it stays well defined under Adam.
+                c and c_i start at zero, so round 1 is plain FedAvg.
+  on the server, which gets delta = average of the hospitals' models - global model
+    fedavgm     m = beta1 * m + delta;  w += server_lr * m  (Hsu et al. 2019).
+                server_lr 1, beta1 0 is FedAvg. Default 0.1 and 0.9: the
+                steady-state step server_lr / (1 - beta1) is FedAvg's.
+    fedadam     Adam on delta (Reddi et al. 2021, no bias correction):
+    fedyogi     m = beta1 * m + (1 - beta1) * delta, v updated per the method,
+    fedadagrad  w += server_lr * m / (sqrt(v) + tau).
+                Their server_lr needs tuning: it caps how far a weight moves
+                per round, so few-round runs (large T) need a larger one.
+
+Only trainable weights get the server optimizer and SCAFFOLD's correction;
+BatchNorm's running statistics are averaged as in FedAvg. Hyperparameters go
+into the method name in the CSVs (e.g. "fedprox-mu0.01", "fedadam-slr0.01"),
+so runs with different settings stay apart in summarize.py.
 
 Writes, under results/:
     isic.csv              test scores along the way, per hospital and over all patients
@@ -49,15 +79,26 @@ from flamby.datasets.fed_isic2019 import (BATCH_SIZE, LR, NUM_CLIENTS, Baseline,
                                           BaselineLoss, FedIsic2019)
 
 p = argparse.ArgumentParser()
-p.add_argument("--method", choices=["pooled", "fedavg", "local"], required=True)
+CLIENT_SIDE = ["fedavg", "fedprox", "scaffold"]
+SERVER_SIDE = ["fedavgm", "fedadam", "fedyogi", "fedadagrad"]
+FEDERATED = CLIENT_SIDE + SERVER_SIDE
+p.add_argument("--method", choices=["pooled", "local", *FEDERATED], required=True)
 p.add_argument("--seed", type=int, default=0)
 p.add_argument("--epochs", type=float, default=20, help="pooled-equivalent epochs (FLamby: 20)")
-p.add_argument("--T", type=int, default=100, help="FedAvg local steps per round")
+p.add_argument("--T", type=int, default=100, help="federated: local steps per round")
 p.add_argument("--opt", choices=["adam", "sgd"], default="adam")
 p.add_argument("--lr", type=float, default=LR)
 p.add_argument("--keep-opt", action="store_true",
-               help="FedAvg: each hospital keeps its optimizer state across rounds "
+               help="federated: each hospital keeps its optimizer state across rounds "
                     "instead of starting a fresh one every round")
+p.add_argument("--mu", type=float, default=0.01, help="fedprox: weight of the proximal term")
+p.add_argument("--server-lr", type=float, default=None,
+               help="fedavgm (default 0.1) and fedadam/fedyogi/fedadagrad (default 0.01)")
+p.add_argument("--beta1", type=float, default=0.9,
+               help="server momentum: fedavgm, and first moment of fedadam/fedyogi/fedadagrad")
+p.add_argument("--beta2", type=float, default=0.99, help="fedadam/fedyogi: second moment")
+p.add_argument("--tau", type=float, default=1e-3,
+               help="fedadam/fedyogi/fedadagrad: adaptivity, added to sqrt(v)")
 p.add_argument("--eval-every", type=float, default=1.0, help="evaluate about this often, in epochs")
 p.add_argument("--workers", type=int, default=int(os.environ.get("SLURM_CPUS_ON_NODE", 4)),
                help="data-loading processes (shared by all hospitals' loaders)")
@@ -68,14 +109,32 @@ p.add_argument("--data-path", default=None,
                     "(default: where download_isic.py recorded it)")
 p.add_argument("--out", default="results")
 args = p.parse_args()
-if args.keep_opt and args.method != "fedavg":
-    p.error("--keep-opt only applies to --method fedavg")
+FED = args.method in FEDERATED
+if args.keep_opt and not FED:
+    p.error("--keep-opt only applies to the federated methods")
 OPT_LABEL = args.opt + ("-keep" if args.keep_opt else "")
+if args.server_lr is None:
+    args.server_lr = 0.1 if args.method == "fedavgm" else 0.01
+
+# Method name as written to the CSVs, with the settings that tell runs apart.
+LABEL = args.method
+if args.method == "fedprox":
+    LABEL += f"-mu{args.mu:g}"
+elif args.method == "fedavgm":
+    LABEL += f"-slr{args.server_lr:g}-b{args.beta1:g}"
+elif args.method in SERVER_SIDE:
+    LABEL += f"-slr{args.server_lr:g}"
+    if args.tau != 1e-3:
+        LABEL += f"-tau{args.tau:g}"
+    if args.beta1 != 0.9:
+        LABEL += f"-b{args.beta1:g}"
+    if args.beta2 != 0.99 and args.method != "fedadagrad":
+        LABEL += f"-bb{args.beta2:g}"
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 OUT = Path(args.out)
 OUT.mkdir(parents=True, exist_ok=True)
-TAG = args.method + (f"_T{args.T}" if args.method == "fedavg" else "")
+TAG = LABEL + (f"_T{args.T}" if FED else "")
 print(f"{TAG} {OPT_LABEL} seed {args.seed} on {DEVICE}"
       + (f" ({torch.cuda.get_device_name()})" if DEVICE.type == "cuda" else ""), flush=True)
 
@@ -99,7 +158,7 @@ print("train images per hospital:", SIZES, " test:", [len(d) for d in TEST], flu
 
 # FedAvg keeps all six hospitals' loaders open at once, so the workers are
 # split between them; pooled and local only ever have one open.
-n_loaders = NUM_CLIENTS if args.method == "fedavg" else 1
+n_loaders = NUM_CLIENTS if FED else 1
 WORKERS = max(1, args.workers // n_loaders)
 
 
@@ -134,14 +193,85 @@ def make_opt(model):
 LOSS = BaselineLoss()
 
 
-def train_steps(model, it, opt, steps):
+def train_steps(model, it, opt, steps, on_grad=None):
+    """`on_grad`, if given, runs between backward and the optimizer step and
+    may change the gradients (FedProx's pull, SCAFFOLD's correction)."""
     model.train()
     for _ in range(steps):
         xb, yb = next(it)
         xb, yb = xb.to(DEVICE, non_blocking=True), yb.to(DEVICE, non_blocking=True)
         opt.zero_grad()
         LOSS(model(xb), yb).backward()
+        if on_grad:
+            on_grad()
         opt.step()
+
+
+def prox_pull(local, anchor):
+    """FedProx: the gradient of mu/2 * ||w - anchor||^2 is mu * (w - anchor)."""
+    params = list(local.parameters())
+
+    @torch.no_grad()
+    def on_grad():
+        for p_, a in zip(params, anchor):
+            if p_.grad is not None:
+                p_.grad.add_(p_ - a, alpha=args.mu)
+    return on_grad
+
+
+def scaffold_correction(local, c, c_i):
+    """SCAFFOLD: adds c - c_i to each gradient, and sums the raw gradients so
+    the caller can set the hospital's new c_i to their mean."""
+    params = list(local.parameters())
+    shift = [a - b for a, b in zip(c, c_i)]
+    grad_sum = [torch.zeros_like(p_) for p_ in params]
+
+    @torch.no_grad()
+    def on_grad():
+        for p_, s, g in zip(params, shift, grad_sum):
+            if p_.grad is not None:
+                g.add_(p_.grad)
+                p_.grad.add_(s)
+    return on_grad, grad_sum
+
+
+class Server:
+    """Turns the size-weighted average of the hospitals' models into the next
+    global model: the average itself (fedavg, fedprox, scaffold), or one step
+    of a server optimizer along delta = average - global."""
+
+    def __init__(self, model):
+        self.params = [k for k, _ in model.named_parameters()]
+        self.m, self.v = {}, {}
+
+    @torch.no_grad()
+    def step(self, model, avg):
+        if args.method not in SERVER_SIDE:
+            return avg
+        x = model.state_dict()
+        new = dict(avg)                       # buffers (BatchNorm stats) stay averaged
+        b1, b2, tau, lr = args.beta1, args.beta2, args.tau, args.server_lr
+        for k in self.params:
+            w = x[k].float()
+            d = avg[k] - w
+            if k not in self.m:
+                self.m[k] = torch.zeros_like(d)
+                self.v[k] = torch.full_like(d, tau ** 2)
+            m, v = self.m[k], self.v[k]
+            if args.method == "fedavgm":
+                m.mul_(b1).add_(d)
+                new[k] = w + lr * m
+                continue
+            m.mul_(b1).add_(d, alpha=1 - b1)
+            d2 = d * d
+            if args.method == "fedadam":
+                v.mul_(b2).add_(d2, alpha=1 - b2)
+            elif args.method == "fedyogi":
+                v.sub_((1 - b2) * d2 * torch.sign(v - d2))
+            else:  # fedadagrad
+                v.add_(d2)
+            new[k] = w + lr * m / (v.sqrt() + tau)
+        return new
 
 
 # ---------------------------------------------------------------- evaluation
@@ -201,7 +331,7 @@ def log(model, round_, steps, epochs, hospitals=range(NUM_CLIENTS), final=False)
         if f.tell() == 0:
             w.writeheader()
         for r in rows:
-            w.writerow({"method": args.method, "T": args.T if args.method == "fedavg" else "",
+            w.writerow({"method": LABEL, "T": args.T if FED else "",
                         "seed": args.seed, "round": round_, "steps": steps,
                         "epochs": round(epochs, 3), "lr": args.lr, "opt": OPT_LABEL,
                         "seconds": round(time.time() - T0), **r})
@@ -238,8 +368,9 @@ if args.method == "pooled":
         done += n
         log(model, 0, done, done / STEPS_PER_EPOCH, final=done >= TOTAL)
 
-elif args.method == "fedavg":
+elif FED:
     model = make_model()
+    server = Server(model)
     if args.keep_opt:
         # One model and one optimizer per hospital. load_state_dict copies the
         # global weights into the same parameter tensors, so each optimizer's
@@ -251,18 +382,30 @@ elif args.method == "fedavg":
     its = [batches(train_loader(d, args.seed * 1000 + i)) for i, d in enumerate(TRAIN)]
     rounds = -(-TOTAL // args.T)
     weights = [n / sum(SIZES) for n in SIZES]
-    print(f"{rounds} rounds of {args.T} local steps", flush=True)
+    if args.method == "scaffold":
+        def zeros():
+            return [torch.zeros_like(p_) for p_ in model.parameters()]
+        c, c_hosp = zeros(), [zeros() for _ in range(NUM_CLIENTS)]
+    print(f"{LABEL}: {rounds} rounds of {args.T} local steps", flush=True)
     log(model, 0, 0, 0)
     next_eval = EVAL_EVERY
     for r in range(1, rounds + 1):
         avg = None
+        anchor = [p_.detach().clone() for p_ in model.parameters()]
         for i, (it, wgt) in enumerate(zip(its, weights)):
             if args.keep_opt:
                 local, opt = locals_[i], opts[i]
             else:
                 opt = None
             local.load_state_dict(model.state_dict())
-            train_steps(local, it, opt or make_opt(local), args.T)
+            on_grad = None
+            if args.method == "fedprox":
+                on_grad = prox_pull(local, anchor)
+            elif args.method == "scaffold":
+                on_grad, grad_sum = scaffold_correction(local, c, c_hosp[i])
+            train_steps(local, it, opt or make_opt(local), args.T, on_grad)
+            if args.method == "scaffold":
+                c_hosp[i] = [g / args.T for g in grad_sum]
             sd = local.state_dict()
             if avg is None:
                 avg = {k: v.float() * wgt for k, v in sd.items()}
@@ -271,7 +414,11 @@ elif args.method == "fedavg":
                     avg[k] += v.float() * wgt
         # BatchNorm's running stats are averaged like the weights; its integer
         # batch counter is cast back to its own type.
-        model.load_state_dict({k: v.to(model.state_dict()[k].dtype) for k, v in avg.items()})
+        if args.method == "scaffold":
+            # every hospital takes part every round, so c is just the weighted mean of the c_i
+            c = [sum(wgt * ci[j] for ci, wgt in zip(c_hosp, weights)) for j in range(len(c))]
+        new = server.step(model, avg)
+        model.load_state_dict({k: v.to(model.state_dict()[k].dtype) for k, v in new.items()})
         steps = r * args.T
         if steps >= next_eval or r == rounds:
             log(model, r, steps, steps / STEPS_PER_EPOCH, final=r == rounds)

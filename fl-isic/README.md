@@ -1,4 +1,4 @@
-# fl-isic — FedAvg on Fed-ISIC2019
+# fl-isic — FedAvg and other federated strategies on Fed-ISIC2019
 
 FLamby's Fed-ISIC2019: dermoscopy images of skin lesions, 8 diagnosis
 classes, split by the hospital (or archive) each image came from.
@@ -67,11 +67,14 @@ it. Arguments (see `python isic.py -h`):
 
 | argument | default | what it is |
 |---|---|---|
-| `--method` | | `pooled`, `fedavg` or `local` |
+| `--method` | | `pooled`, `local`, `fedavg`, `fedprox`, `scaffold`, `fedavgm`, `fedadam`, `fedyogi` or `fedadagrad` |
 | `--epochs` | 20 | training budget in pooled-equivalent epochs (FLamby's pooled default) |
 | `--T` | 100 | FedAvg local steps per round |
 | `--opt`, `--lr` | adam, 5e-4 | same for every method (FLamby's pooled setting) |
-| `--keep-opt` | off | FedAvg: each hospital keeps its optimizer state across rounds |
+| `--keep-opt` | off | federated: each hospital keeps its optimizer state across rounds |
+| `--mu` | 0.01 | FedProx: weight of the pull toward the global model |
+| `--server-lr` | 0.1 / 0.01 | FedAvgM / FedAdam, FedYogi, FedAdagrad |
+| `--beta1`, `--beta2`, `--tau` | 0.9, 0.99, 1e-3 | server optimizer momentum, second moment, adaptivity |
 | `--eval-every` | 1 | evaluate about this often, in epochs |
 | `--max-images` | | cap every train/test set, for quick tests |
 
@@ -160,6 +163,75 @@ ready in the morning:
 
 ```bash
 bash run_keepopt.sh
+```
+
+### Other federated strategies
+
+`isic.py` also runs FedProx, SCAFFOLD, FedAvgM, FedAdam, FedYogi and
+FedAdagrad. They use FedAvg's rounds unchanged (same budget, T, weighting and
+`--keep-opt`) and change one side:
+
+| method | changes | what it does |
+|---|---|---|
+| `fedprox` | hospitals | adds mu/2 · ‖w − w_global‖² to the loss, pulling each hospital back toward the round's global model |
+| `scaffold` | hospitals | adds c − c_i to every gradient, so each hospital steps roughly along the global gradient instead of its own |
+| `fedavgm` | server | momentum on the round's update: m = β1·m + Δ, w += server_lr · m |
+| `fedadam`, `fedyogi`, `fedadagrad` | server | Adam / Yogi / Adagrad on Δ (Reddi et al. 2021) |
+
+Δ is the size-weighted average of the hospitals' models minus the global
+model. SCAFFOLD's c_i is the mean of hospital i's raw gradients over its last
+round (the paper's option II under plain SGD, still defined under Adam), and c
+is their size-weighted mean; both start at zero, so round 1 is FedAvg. The
+server optimizers and SCAFFOLD only touch trainable weights; BatchNorm's
+running statistics are averaged as in FedAvg. Settings go into the method name
+in the CSVs (`fedprox-mu0.01`, `fedadam-slr0.01`, `fedavgm-slr0.1-b0.9`), so
+`summarize.py` keeps different settings apart. It does not separate kept from
+fresh Adam, so keep those in different folders.
+
+They target client drift, which is what we think pulls the right side of the
+T sweep down (hospitals 1 and 5 are 84–94% nevus, and hundreds of local steps
+fit that mix). Expect FedProx and SCAFFOLD to matter most at large T, and the
+server optimizers to matter at small T, where there are many rounds for them to
+act on. At T = 5820 (one round) only FedProx changes anything.
+
+`sweep_algos.sh` submits every method at T = 20, 291 and 970 (291, 20 and 6
+rounds), seeds 0–2, with kept Adam, into `results_algos/`, copies pooled's rows
+in as the reference and runs `summarize.py` when the jobs end. 63 GPU jobs;
+T = 20 took about 85 minutes per job with kept Adam on an H100, larger T less.
+
+The server learning rate needs tuning before the full sweep. With FedAdam a
+weight moves at most about server_lr per round, so at T = 970 (6 rounds) the
+default 0.01 can leave the model close to its ImageNet start. A one-seed tune
+at T = 97 and 970 first (30 jobs):
+
+```bash
+SEEDS=0 TS="97 970" ALGOS="fedprox" MUS="0.001 0.01 0.1" OUT=results_algos_tune bash sweep_algos.sh
+SEEDS=0 TS="97 970" ALGOS="fedavgm fedadam fedyogi" SLRS="0.003 0.01 0.03 0.1" OUT=results_algos_tune bash sweep_algos.sh
+```
+
+then pass the best values to the full run, one method at a time if they differ:
+
+```bash
+ALGOS="fedavg scaffold" bash sweep_algos.sh
+ALGOS=fedprox MUS=0.01 bash sweep_algos.sh
+ALGOS="fedadam fedyogi" SLRS=0.03 bash sweep_algos.sh
+```
+
+`summary.md` gets a table of balanced accuracy with one row per method and one
+column per T, and `isic_T_sweep.png` plots every method against T with its
+score labelled at the end of its line. `results_*/` folders are ignored by git,
+so add the finished folder with `git add -f results_algos`. Pooled's copied
+rows are 20-epoch runs; for another `--epochs`, put matching pooled rows in a
+fresh `OUT` first.
+
+Every method is checked on a CPU in about 3 minutes against a stand-in for
+FLamby (tiny model, random images; no GPU or data needed): it runs end to end
+with and without `--keep-opt`, FedProx with mu = 0 and FedAvgM with server lr
+1 and β1 = 0 reproduce FedAvg exactly, single-round SCAFFOLD equals FedAvg,
+and FedProx, SCAFFOLD and FedAdam do change the result.
+
+```bash
+pip install pytest && python -m pytest tests -q
 ```
 
 ## Budget
