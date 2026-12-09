@@ -34,7 +34,13 @@ keep=(); [ "$KEEP" = 1 ] && keep=(--keep-opt)
 ids=()
 submit() {  # name, then isic.py arguments
   local name=$1; shift
-  ids+=("$(sbatch --parsable -J "$name" isic.sbatch "$@" "${keep[@]}" --out "$OUT" "${EXTRA[@]}")")
+  local id
+  if ! id=$(sbatch --parsable -J "$name" isic.sbatch "$@" "${keep[@]}" --out "$OUT" "${EXTRA[@]}"); then
+    echo "sbatch refused $name ($*); stopping." >&2
+    echo "already submitted from this call: ${#ids[@]} jobs: ${ids[*]:-none} (no summary job)" >&2
+    exit 1
+  fi
+  ids+=("$id")
 }
 EXTRA=("$@")
 for a in $ALGOS; do
