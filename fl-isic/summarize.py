@@ -4,8 +4,10 @@
     python summarize.py results40    # same for another results folder
 
 Writes <folder>/summary.md, <folder>/isic_curve_<metric>.png, <folder>/isic_trend.png
-and, once there is more than one FedAvg T, <folder>/isic_T_sweep.png.
+and, once there is more than one federated run, <folder>/isic_T_sweep.png. Federated
+runs are told apart by method name (with its settings, e.g. "fedprox-mu0.01") and T.
 """
+import re
 import sys
 from pathlib import Path
 
@@ -26,7 +28,9 @@ d = d[d.method != "method"]          # header repeated by jobs that started toge
 for c in ["seed", "round", "steps", "epochs", "n", "seconds", *METRICS]:
     d[c] = pd.to_numeric(d[c], errors="coerce")
 # Jobs appending at the same moment can splice two lines into one; drop those.
-ok = d.method.isin(["pooled", "fedavg", "local"]) & d.client.isin(CLIENTS + ["all"]) \
+BASES = ["fedavg", "fedprox", "scaffold", "fedavgm", "fedadam", "fedyogi", "fedadagrad"]
+VALID = re.compile(rf"^(pooled|local|({'|'.join(BASES)})(-[A-Za-z0-9.+-]+)?)$")
+ok = d.method.fillna("").str.match(VALID) & d.client.isin(CLIENTS + ["all"]) \
     & d[["seed", "steps", "epochs", "n", *METRICS]].notna().all(axis=1)
 if (~ok).any():
     print(f"skipping {(~ok).sum()} malformed rows of {OUT / 'isic.csv'}:")
@@ -34,17 +38,39 @@ if (~ok).any():
 d = d[ok].copy()
 d[["seed", "round", "steps", "n"]] = d[["seed", "round", "steps", "n"]].astype(int)
 d["T"] = pd.to_numeric(d["T"], errors="coerce")
-d["run"] = d.method + np.where(d.method == "fedavg",
-                               " T=" + d["T"].fillna(0).astype(int).astype(str), "")
+FEDERATED = ~d.method.isin(["pooled", "local"])
+d["run"] = d.method + np.where(FEDERATED, " T=" + d["T"].fillna(0).astype(int).astype(str), "")
 d = d.drop_duplicates(["run", "seed", "steps", "client"], keep="last")
 final = d.loc[d.groupby(["run", "seed", "client"]).steps.idxmax()]
-FED = sorted((r for r in set(d.run) if r.startswith("fedavg")), key=lambda r: int(r[len("fedavg T="):]))
+
+
+def method_of(run):
+    return run.split(" T=")[0]
+
+
+def T_of(run):
+    return int(run.split(" T=")[1])
+
+
+def method_order(m):
+    base = m.split("-")[0]
+    return (BASES.index(base), m)
+
+
+FED = sorted((r for r in set(d.run) if " T=" in r), key=lambda r: (method_order(method_of(r)), T_of(r)))
+METHODS = sorted({method_of(r) for r in FED}, key=method_order)
 RUNS = [r for r in ["local", "pooled"] if r in set(d.run)] + FED
-# pooled blue; FedAvg orange when there is one T, light to dark by T when there are several
+# pooled blue. One federated method: orange, light to dark by T. Several: one
+# colour family per method, light to dark by T within it.
 COLORS = {"pooled": "#2a78d6"}
-_cmap = plt.get_cmap("YlOrRd")
-for i, r in enumerate(FED):
-    COLORS[r] = "#eb6834" if len(FED) == 1 else _cmap(0.35 + 0.6 * i / (len(FED) - 1))
+FAMILIES = ["Oranges", "Purples", "Greens", "Reds", "Greys", "YlOrBr", "PuRd", "BuGn", "copper"]
+METHOD_COLOR = {}
+for j, meth in enumerate(METHODS):
+    runs = [r for r in FED if method_of(r) == meth]
+    cmap = plt.get_cmap("YlOrRd" if len(METHODS) == 1 else FAMILIES[j % len(FAMILIES)])
+    METHOD_COLOR[meth] = "#eb6834" if len(METHODS) == 1 else cmap(0.75)
+    for i, r in enumerate(runs):
+        COLORS[r] = METHOD_COLOR[meth] if len(runs) == 1 else cmap(0.4 + 0.55 * i / (len(runs) - 1))
 lines = []
 
 
@@ -108,14 +134,14 @@ def arrays(run_tag):
 
 tags = {r: r.replace(" T=", "_T") for r in RUNS if r != "local"}
 arr = {r: arrays(t) for r, t in tags.items()}
-fed = [r for r in tags if r.startswith("fedavg")]
+fed = [r for r in tags if " T=" in r]
 if "pooled" in arr and fed:
     y0, _, cl = next(iter(arr["pooled"].values()))
     rng = np.random.default_rng(0)
     idx_by_client = [np.where(cl == c)[0] for c in CLIENTS]
     boots = [np.concatenate([rng.choice(ix, len(ix)) for ix in idx_by_client])
              for _ in range(N_BOOT)]
-    lines.append("## FedAvg minus pooled on all test images (paired bootstrap)\n")
+    lines.append("## Federated minus pooled on all test images (paired bootstrap)\n")
     lines.append(f"Test images resampled with replacement within each hospital, {N_BOOT} "
                  "times; both methods scored on the same resamples, averaged over seeds. "
                  "`*` marks an interval that excludes 0.\n")
@@ -130,7 +156,7 @@ if "pooled" in arr and fed:
             lo, hi = np.percentile(diffs, [2.5, 97.5])
             star = "*" if lo > 0 or hi < 0 else ""
             rows.append([f, name, f"{point:+.3f} [{lo:+.3f}, {hi:+.3f}]{star}"])
-    table(["run", "metric", "FedAvg − pooled [95% CI]"], rows)
+    table(["run", "metric", "run − pooled [95% CI]"], rows)
 
 # ---------------------------------------------------------------- curves
 for m, name in METRICS.items():
@@ -214,11 +240,21 @@ fig.tight_layout(rect=(0, 0.04, 1, 1))
 fig.savefig(OUT / "isic_trend.png", dpi=200)
 plt.close(fig)
 
-# ---------------------------------------------------------------- T sweep
+# ---------------------------------------------------------------- T sweep / methods
+def spread(ys, gap):
+    """Nudge label heights apart so end-of-line labels don't overlap."""
+    order = np.argsort(ys)
+    out = np.array(ys, dtype=float)
+    for a, b in zip(order[:-1], order[1:]):
+        if out[b] - out[a] < gap:
+            out[b] = out[a] + gap
+    return out
+
+
 if len(FED) > 1:
     fin = final[final.client == "all"]
     pooled_fin = fin[fin.run == "pooled"]
-    lines.append("## FedAvg local steps per round (T), all test images\n")
+    lines.append("## Federated runs by local steps per round (T), all test images\n")
     lines.append("Final score, mean ± std over seeds. Rounds = steps / T, so T = 1 averages "
                  "after every step and the largest T averages once at the end. T values that "
                  "don't divide the budget run a few extra steps (see `steps`).\n")
@@ -232,25 +268,63 @@ if len(FED) > 1:
             f"{f_[m].mean():.3f} ± {f_[m].std():.3f}" for m in METRICS]])
     table(["run", "rounds", "steps", *METRICS.values()], rows)
 
-    fig, axes = plt.subplots(1, len(METRICS), figsize=(4.2 * len(METRICS), 3.8))
-    Ts = np.array([int(r[len("fedavg T="):]) for r in FED])
+    Ts_all = sorted({T_of(r) for r in FED})
+    if len(METHODS) > 1:
+        lines.append("## Methods side by side: balanced accuracy, all test images\n")
+        lines.append("Final score, mean ± std over seeds; best federated run at each T in bold. "
+                     + (f"Pooled: {pooled_fin.balanced_accuracy.mean():.3f} ± "
+                        f"{pooled_fin.balanced_accuracy.std():.3f}." if len(pooled_fin) else "")
+                     + "\n")
+        g = fin[fin.run.isin(FED)].groupby("run").balanced_accuracy.agg(["mean", "std"])
+        rows = []
+        for meth in METHODS:
+            cells = []
+            for T in Ts_all:
+                r = f"{meth} T={T}"
+                cells.append(f"{g.loc[r, 'mean']:.3f} ± {g.loc[r, 'std']:.3f}"
+                             if r in g.index else "-")
+            rows.append([meth, *cells])
+        for j, T in enumerate(Ts_all):
+            col = {m: g.loc[f"{m} T={T}", "mean"] for m in METHODS if f"{m} T={T}" in g.index}
+            if len(col) > 1:
+                best = max(col, key=col.get)
+                i = METHODS.index(best)
+                rows[i][j + 1] = f"**{rows[i][j + 1]}**"
+        table(["method", *[f"T={T}" for T in Ts_all]], rows)
+
+    fig, axes = plt.subplots(1, len(METRICS), figsize=(4.6 * len(METRICS), 4.0))
     for ax, (m, name) in zip(axes, METRICS.items()):
-        g = fin[fin.run.isin(FED)].groupby("run")[m].agg(["mean", "std"]).loc[FED]
-        ax.errorbar(Ts, g["mean"], yerr=g["std"], color="#eb6834", marker="o", ms=4,
-                    lw=1.8, capsize=3, label="FedAvg")
+        g = fin[fin.run.isin(FED)].groupby("run")[m].agg(["mean", "std"])
+        ends = []
+        for meth in METHODS:
+            rs = [r for r in FED if method_of(r) == meth]
+            Ts = [T_of(r) for r in rs]
+            mu_, sd_ = g.loc[rs, "mean"].to_numpy(), g.loc[rs, "std"].fillna(0).to_numpy()
+            ax.errorbar(Ts, mu_, yerr=sd_, color=METHOD_COLOR[meth], marker="o", ms=4,
+                        lw=1.8, capsize=3)
+            ends.append((meth, Ts[-1], mu_[-1]))
         if len(pooled_fin):
             mu, sd = pooled_fin[m].mean(), pooled_fin[m].std()
-            ax.axhline(mu, color=COLORS["pooled"], ls="--", lw=1.5, label="pooled")
+            ax.axhline(mu, color=COLORS["pooled"], ls="--", lw=1.5)
             ax.axhspan(mu - sd, mu + sd, color=COLORS["pooled"], alpha=0.12, lw=0)
+            ends.append(("pooled", max(Ts_all), mu))
+        lo, hi = ax.get_ylim()
+        ys = spread([e[2] for e in ends], 0.06 * (hi - lo))
+        for (lab, x, y), yl in zip(ends, ys):
+            ax.annotate(f"{lab} {y:.3f}", (x, y), xytext=(x * 1.12, yl), textcoords="data",
+                        va="center", fontsize=7.5,
+                        color=COLORS["pooled"] if lab == "pooled" else METHOD_COLOR[lab])
         ax.set_xscale("log")
-        ax.set_xlabel("local steps per round (T)")
+        ax.set_xticks(Ts_all, [str(T) for T in Ts_all])
+        ax.minorticks_off()
+        ax.set_xlim(min(Ts_all) / 1.4, max(Ts_all) * (4 if len(METHODS) > 1 else 2))
+        ax.set_xlabel("local steps per round, T (log scale)")
         ax.set_title(f"test {name}, all 4650 images", fontsize=11, loc="left")
         ax.grid(alpha=0.25, lw=0.6)
         for sp in ["top", "right"]:
             ax.spines[sp].set_visible(False)
-    axes[0].legend(frameon=False, fontsize=9)
-    fig.text(0.01, 0.01, "Final model, mean ± 1 std over seeds. Pooled: dashed line and band.",
-             fontsize=8.5, color="#52514e")
+    fig.text(0.01, 0.01, "Final model, mean ± 1 std over seeds; each line labelled with its score "
+             "at its largest T. Pooled: dashed line and band.", fontsize=8.5, color="#52514e")
     fig.tight_layout(rect=(0, 0.04, 1, 1))
     fig.savefig(OUT / "isic_T_sweep.png", dpi=200)
     plt.close(fig)
