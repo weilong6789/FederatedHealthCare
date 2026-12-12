@@ -234,6 +234,54 @@ and FedProx, SCAFFOLD and FedAdam do change the result.
 pip install pytest && python -m pytest tests -q
 ```
 
+### Results: federated strategies (3 seeds, 20 epochs, kept Adam)
+
+Tuned on seed 0 at T = 97 and 970 (`results_algos_tune/`): FedProx mu 0.01,
+FedAvgM server lr 0.1, FedAdam 0.01, FedYogi 0.003. FedAdagrad was not tuned
+and uses FedAdam's 0.01. Full runs in `results_algos/`.
+
+Balanced accuracy on all 4650 test images, mean ± std over seeds (pooled
+0.748 ± 0.006):
+
+| method | T = 20 (291 rounds) | T = 291 (20 rounds) | T = 970 (6 rounds) |
+|---|---|---|---|
+| FedAvg | 0.711 ± 0.034 | 0.688 ± 0.013 | 0.654 ± 0.024 |
+| FedProx | 0.703 ± 0.022 | 0.725 ± 0.018 | **0.713 ± 0.013** |
+| SCAFFOLD | 0.700 ± 0.009 | **0.738 ± 0.004** | 0.675 ± 0.024 |
+| FedAvgM | 0.720 ± 0.015 | 0.702 ± 0.024 | 0.643 ± 0.019 |
+| FedAdam | 0.656 ± 0.029 | 0.671 ± 0.009 | 0.641 ± 0.010 |
+| FedYogi | 0.723 ± 0.006 | 0.696 ± 0.018 | 0.628 ± 0.013 |
+| FedAdagrad | **0.739 ± 0.003** | 0.688 ± 0.008 | 0.433 ± 0.028 |
+
+Method minus FedAvg at the same T, paired bootstrap over test images (500
+resamples within each hospital, averaged over seeds; `*` excludes 0). The
+interval covers test-set sampling only, not seed-to-seed spread, which is
+0.01–0.03 here, so read differences under about 0.03 as ties.
+
+| method | T = 20 | T = 291 | T = 970 |
+|---|---|---|---|
+| FedProx | −0.008 [−0.019, +0.006] | +0.037 [+0.026, +0.049]* | +0.059 [+0.047, +0.072]* |
+| SCAFFOLD | −0.010 [−0.023, +0.002] | +0.050 [+0.038, +0.063]* | +0.021 [+0.007, +0.035]* |
+| FedAvgM | +0.009 [−0.006, +0.023] | +0.014 [+0.001, +0.026]* | −0.011 [−0.024, +0.005] |
+| FedAdam | −0.055 [−0.070, −0.040]* | −0.017 [−0.028, −0.005]* | −0.013 [−0.026, −0.001]* |
+| FedYogi | +0.012 [−0.000, +0.024] | +0.008 [−0.005, +0.020] | −0.027 [−0.040, −0.012]* |
+| FedAdagrad | +0.029 [+0.015, +0.041]* | +0.000 [−0.013, +0.014] | −0.221 [−0.239, −0.203]* |
+
+- With many rounds (T = 20) every method is within about 0.03 of FedAvg; there
+  is little drift to correct.
+- With few rounds, the two client-side fixes help. FedProx gains 0.06 over
+  FedAvg at T = 970 and loses only 0.025 from T = 291 to 970, where FedAvg
+  loses 0.034. SCAFFOLD at T = 291 (0.738) is the closest any federated run
+  gets to pooled: −0.010 [−0.025, +0.006], a tie.
+- The server optimizers don't help at large T. FedAdagrad's collapse at
+  T = 970 is its untuned server lr: without bias correction its first steps
+  are about 10 times smaller than FedAdam's, so 6 rounds barely move the model
+  from its ImageNet start.
+- Hospital 4 is still the problem. Its balanced accuracy at T = 291 is 0.41
+  (FedAvg), 0.46 (FedProx) and 0.45 (SCAFFOLD) against pooled's 0.65.
+  Hospital 3 recovers most of the way under SCAFFOLD (0.61 against FedAvg's
+  0.47 and pooled's 0.64).
+
 ## Budget
 
 One pooled epoch is 291 steps of batch 64, so the default 20 epochs is 5820
